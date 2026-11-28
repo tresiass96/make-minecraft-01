@@ -248,39 +248,79 @@ function lookAt(x, y, z) {
   player.pitch = Math.max(-1.4, Math.min(1.4, Math.asin(d.y / d.length())));
 }
 
+/** The isle a staged shot should aim at: another isle at or below the home one,
+ * far enough to read as a separate island, richest in crystals first. */
+function farIsle() {
+  const isle = world.spawnIsle;
+  const crystalsOn = (i) =>
+    world.crystals.filter((c) => Math.abs(c.x - i.cx) <= i.rx && Math.abs(c.z - i.cz) <= i.rz).length;
+  return (
+    world.isles
+      .filter((i) => i !== isle && i.cy <= isle.cy + 2 && Math.hypot(i.cx - isle.cx, i.cz - isle.cz) > 12)
+      .sort(
+        (a, b) =>
+          crystalsOn(b) - crystalsOn(a) ||
+          Math.hypot(a.cx - isle.cx, a.cz - isle.cz) - Math.hypot(b.cx - isle.cx, b.cz - isle.cz),
+      )[0] ?? isle
+  );
+}
+
 function stage() {
   if (shot === 'start') {
     screens.title.hidden = false;
     return;
   }
   begin(false);
+  $('hint').hidden = true; // a staged still has no pointer to capture
   if (shot === 'play') {
+    // Stand on the home isle's moss a few steps back from the rim, looking across
+    // the void at the far isle and the crystals sitting on top of it.
     const isle = world.spawnIsle;
+    const far = farIsle();
     const target = world.crystals
-      .filter((c) => c.isle !== isle && world.get(c.x, c.y, c.z) === 'crystal')
-      .sort((a, b) => Math.hypot(a.x - isle.cx, a.z - isle.cz) - Math.hypot(b.x - isle.cx, b.z - isle.cz))[0];
-    player.gravity = -1;
-    player.pos = { x: isle.cx + 3.5, y: isle.cy + 2.2, z: isle.cz + 2.5 };
+      .filter((c) => Math.abs(c.x - far.cx) <= far.rx + 1 && Math.abs(c.z - far.cz) <= far.rz + 1)
+      .sort((a, b) => b.y - a.y)[0];
+    const px = isle.cx + 3;
+    const pz = isle.cz - 4;
+    let ground = isle.cy;
+    for (let y = isle.cy + 6; y > isle.cy - 8; y--) if (world.solid(px, y, pz)) { ground = y + 1; break; }
     for (let y = 0; y < 3; y++) world.set(isle.cx + 1, isle.cy + 4 + y, isle.cz + 4, 'wood');
     for (let x = 0; x < 3; x++) world.set(isle.cx - 4 + x, isle.cy + 3, isle.cz - 4, null);
     view.reset();
     view.syncCrystals();
+    player.gravity = -1;
+    player.pos = { x: px + 0.5, y: ground + 0.1, z: pz + 0.5 };
+    player.vel = { x: 0, y: 0, z: 0 };
     player.onGround = true;
-    lookAt(target ? target.x : isle.cx + 8, target ? target.y : isle.cy + 6, target ? target.z : isle.cz + 8);
+    lookAt(target ? target.x : far.cx, target ? target.y : far.cy + 4, target ? target.z : far.cz);
+    player.pitch -= 0.15; // tip the view down so the moss underfoot stays in frame
     state.crystals = 3;
     state.time = 214;
     updateHud();
     $('timer').textContent = formatTime(state.time);
   } else if (shot === 'flip') {
-    const hang = world.crystals.filter((c) => world.get(c.x, c.y - 1, c.z) === 'grass').sort((a, b) => a.y - b.y)[0];
-    const spot = hang ?? { x: world.spawnIsle.cx, y: world.spawnIsle.cy - 6, z: world.spawnIsle.cz };
+    // Hang from the home isle's underside two cells in from the rim, looking out at
+    // the nearest isle that floats at or below this one. The slab is over the
+    // walker's head, the void opens ahead, and the far isle's crystals hang in the sky.
+    const isle = world.spawnIsle;
+    const far = farIsle();
+    const dx = far.cx - isle.cx;
+    const dz = far.cz - isle.cz;
+    const len = Math.hypot(dx, dz) || 1;
+    const stand = {
+      x: Math.round(isle.cx + (dx / len) * Math.max(1, isle.rx - 1)),
+      z: Math.round(isle.cz + (dz / len) * Math.max(1, isle.rz - 1)),
+    };
+    const under = world.undersides.find((p) => p.x === stand.x && p.z === stand.z && p.isle === isle);
+    let roof = under?.y;
+    if (roof === undefined)
+      for (let y = isle.cy + 3; y > isle.cy - 8; y--) if (world.solid(stand.x, y, stand.z)) { roof = y; break; }
     player.gravity = 1;
-    player.pos = { x: spot.x + 0.5, y: spot.y - PLAYER.height + 0.02, z: spot.z + 0.5 };
+    player.pos = { x: stand.x + 0.5, y: (roof ?? isle.cy - 3) - PLAYER.height, z: stand.z + 0.5 };
     player.vel = { x: 0, y: 0, z: 0 };
     player.onGround = true;
-    const other = world.isles.find((i) => i !== world.spawnIsle) ?? world.spawnIsle;
-    player.yaw = Math.atan2(-(other.cx - spot.x), -(other.cz - spot.z));
-    player.pitch = 0.2;
+    player.yaw = Math.atan2(-(far.cx + 0.5 - player.pos.x), -(far.cz + 0.5 - player.pos.z));
+    player.pitch = 0.06;
     state.crystals = 5;
     state.time = 168;
     updateHud();
@@ -299,6 +339,9 @@ $('lose-again').addEventListener('click', restart);
 $('view').addEventListener('click', () => {
   if (state.phase === 'play' && !controls.locked) $('view').requestPointerLock();
 });
+
+// Staging hook: ?shot=… / ?test=1 runs can re-pose the scene from devtools.
+if (shot || params.has('test')) window.__sky = { world, view, player, state, THREE, formatTime, updateHud, stage };
 
 updateHud();
 stage();

@@ -56,4 +56,4 @@ export const BLOCKS = {
 export const HOTBAR = ['stone', 'wood', 'cloud'];
 
 /** Face brightness: the top catches the dusk light, undersides stay cool. */
-export const FACE_SHADE = { top: 1, bottom: 0.62, x: 0.85, z: 0.72 };
+export const FACE_SHADE = { top: 1, bottom: 0.7, x: 0.85, z: 0.72 };

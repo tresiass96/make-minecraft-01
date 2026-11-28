@@ -55,7 +55,7 @@ export class View {
     this.camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.08, 420);
     this.camera.rotation.order = 'YXZ';
 
-    this.scene.add(new THREE.HemisphereLight(0xffd9c0, 0x3a2f55, 1.35));
+    this.scene.add(new THREE.HemisphereLight(0xffd9c0, 0x6a5a7d, 1.35));
     const sun = new THREE.DirectionalLight(0xffd2a8, 1.15);
     sun.position.set(38, 52, -24);
     this.scene.add(sun);
