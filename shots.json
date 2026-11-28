@@ -1,0 +1,30 @@
+[
+  {
+    "file": "01-cover.jpg",
+    "shot": "start",
+    "seed": 7,
+    "url": "game/index.html?shot=start&seed=7",
+    "what": "Title screen over the dusk sky: Skyfall Isles, the F-flip promise, the controls line and Enter the isles."
+  },
+  {
+    "file": "02-play.jpg",
+    "shot": "play",
+    "seed": 7,
+    "url": "game/index.html?shot=play&seed=7",
+    "what": "Play: HUD at 3/10 crystals, 3 lives and the 03:33 clock, home isle underfoot, another isle floating above and a sky-crystal at the crosshair."
+  },
+  {
+    "file": "03-flip.jpg",
+    "shot": "flip",
+    "seed": 7,
+    "url": "game/index.html?shot=flip&seed=7",
+    "what": "Gravity inverted: the walker hangs from an isle underside, camera rolled, GRAVITY INVERTED badge on, 5/10 crystals and three minutes left."
+  },
+  {
+    "file": "04-end.jpg",
+    "shot": "end",
+    "seed": 7,
+    "url": "game/index.html?shot=end&seed=7",
+    "what": "Win screen: 'Every crystal home', 10/10 crystals, 01:36 on the clock, 3 lives left, and the Fly again restart button."
+  }
+]
