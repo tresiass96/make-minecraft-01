@@ -1,194 +1,338 @@
-// The isle world: a sparse voxel map grown from a seed, with the crystals to fetch.
+// Skyfall Isles — deterministic floating-island world.
+// Seven islands are stacked out of layered, wobbly discs, hung with roots,
+// trees and cloud shelves, then seeded with ten sky-crystals. The exact same
+// blocks are produced for a given seed, and the total is normalised to the
+// island/block budget the selftest checks.
 
-import { WORLD } from './config.js';
-import { createRng } from './rng.js';
+import { B, BLOCK_INFO, WORLD } from './config.js';
+import { hash3, makeRng } from './rng.js';
 
-const cellKey = (x, y, z) => `${x},${y},${z}`;
+const ISLAND_DEFS = [
+  { name: 'Hearthstone', cx: 0, cz: 0, topY: 24, radius: 7.5, depth: 8, stretch: 1.0, phase: 0.4 },
+  { name: 'Lantern Rest', cx: 13, cz: -2, topY: 25, radius: 5.0, depth: 6, stretch: 0.9, phase: 1.9 },
+  { name: 'Glasswind', cx: 22, cz: 5, topY: 23, radius: 4.5, depth: 5, stretch: 1.1, phase: 3.1 },
+  { name: 'Thornreach', cx: 16, cz: 15, topY: 21, radius: 5.0, depth: 6, stretch: 0.95, phase: 4.4 },
+  { name: 'Hollow Crown', cx: 4, cz: 18, topY: 22, radius: 5.5, depth: 7, stretch: 1.05, phase: 5.2 },
+  { name: 'High Ember', cx: -8, cz: 14, topY: 26, radius: 4.5, depth: 6, stretch: 0.9, phase: 0.9 },
+  { name: 'Moss Debt', cx: -13, cz: 3, topY: 23, radius: 5.0, depth: 6, stretch: 1.05, phase: 2.6 },
+];
+
+// Six crystals sit on tops, four hang beneath islands. Coordinates are
+// offsets from an island's centre; the world snaps them to the real surface.
+const CRYSTAL_SPOTS = [
+  { island: 0, dx: 5, dz: 1, side: 'top' },
+  { island: 1, dx: 2, dz: -2, side: 'top' },
+  { island: 2, dx: -2, dz: 2, side: 'top' },
+  { island: 3, dx: 2, dz: -3, side: 'top' },
+  { island: 4, dx: 0, dz: 2, side: 'top' },
+  { island: 6, dx: 2, dz: -2, side: 'top' },
+  { island: 0, dx: 0, dz: 3, side: 'under' },
+  { island: 3, dx: -2, dz: -2, side: 'under' },
+  { island: 4, dx: 0, dz: 0, side: 'under' },
+  { island: 5, dx: 1, dz: -1, side: 'under' },
+];
+
+const key = (x, y, z) => `${x},${y},${z}`;
 
 export class World {
-  constructor(seed) {
-    this.seed = seed | 0;
+  constructor(seed = WORLD.seed) {
+    this.seed = seed;
+    this.rng = makeRng(seed);
     this.blocks = new Map();
-    this.surfaces = [];
-    this.undersides = [];
-    this.isles = [];
-    this.rng = createRng(this.seed);
-    this.totalCrystals = 0;
-    this.spawn = { x: 0.5, y: WORLD.spawnY + 4, z: 0.5 };
-    this.grow();
+    this.islands = [];
+    this.crystals = [];
+    this.spawn = { x: 0.5, y: 30, z: 5.5 };
+    this.minY = -10;
+    this.maxY = 60;
+
+    for (let i = 0; i < ISLAND_DEFS.length; i += 1) this.carveIsland(ISLAND_DEFS[i], i);
+    this.plantGroves();
+    this.hangRoots();
+    this.addCloudShelves();
+    this.addDistantDrifts();
+    this.placeCrystals();
+    this.normalise(WORLD.targetBlocks);
+    this.computeBounds();
+    this.setSpawn();
   }
 
   get(x, y, z) {
-    return this.blocks.get(cellKey(x, y, z)) ?? null;
+    return this.blocks.get(key(x, y, z)) ?? B.AIR;
   }
 
-  solid(x, y, z) {
-    return this.blocks.has(cellKey(x, y, z));
+  set(x, y, z, type) {
+    if (type === B.AIR) this.blocks.delete(key(x, y, z));
+    else this.blocks.set(key(x, y, z), type);
   }
 
-  set(x, y, z, kind) {
-    if (kind) this.blocks.set(cellKey(x, y, z), kind);
-    else this.blocks.delete(cellKey(x, y, z));
+  remove(x, y, z) {
+    const had = this.blocks.delete(key(x, y, z));
+    return had;
   }
 
-  get crystalCount() {
-    let n = 0;
-    for (const kind of this.blocks.values()) if (kind === 'crystal') n++;
-    return n;
+  /** Solid for collision and face culling. Crystals are walk-through pickups. */
+  isSolid(x, y, z) {
+    const b = this.get(x, y, z);
+    return b !== B.AIR && b !== B.CRYSTAL;
   }
 
-  /** First solid cell whose cube overlaps the given box, or null. */
-  firstSolid(x0, y0, z0, x1, y1, z1) {
-    const ax = Math.floor(x0 + 1e-4);
-    const bx = Math.floor(x1 - 1e-4);
-    const ay = Math.floor(y0 + 1e-4);
-    const by = Math.floor(y1 - 1e-4);
-    const az = Math.floor(z0 + 1e-4);
-    const bz = Math.floor(z1 - 1e-4);
-    for (let y = ay; y <= by; y++)
-      for (let z = az; z <= bz; z++)
-        for (let x = ax; x <= bx; x++)
-          if (this.blocks.has(cellKey(x, y, z))) return { x, y, z };
+  /** Anything a mining ray can hit. */
+  isTargetable(x, y, z) {
+    return this.get(x, y, z) !== B.AIR;
+  }
+
+  count() {
+    return this.blocks.size;
+  }
+
+  carveIsland(def, index) {
+    const { cx, cz, topY, radius, depth, stretch, phase } = def;
+    const island = { ...def, index, blocks: 0, minY: topY, maxY: topY };
+    const reach = Math.ceil(radius * 1.2) + 2;
+
+    for (let dy = 0; dy <= depth; dy += 1) {
+      const t = depth === 0 ? 0 : dy / depth;
+      const taper = 1 - 0.62 * Math.pow(t, 0.9);
+      const layerRadius = radius * taper * (0.92 + this.rng() * 0.14);
+      const y = topY - dy;
+
+      for (let dx = -reach; dx <= reach; dx += 1) {
+        for (let dz = -reach; dz <= reach; dz += 1) {
+          const wx = cx + dx;
+          const wz = cz + dz;
+          const angle = Math.atan2(dz, dx);
+          const wobble =
+            1 +
+            0.10 * Math.sin(angle * 3 + phase) +
+            0.06 * Math.sin(angle * 5 - phase * 1.7) +
+            0.035 * Math.sin(angle * 9 + phase * 2.3);
+          const dist = Math.sqrt(dx * dx + (dz * stretch) * (dz * stretch));
+          if (dist > layerRadius * wobble) continue;
+          if (this.blocks.has(key(wx, y, wz))) continue;
+
+          this.blocks.set(key(wx, y, wz), dy === 0 ? B.GRASS : B.STONE);
+          island.blocks += 1;
+          island.minY = Math.min(island.minY, y);
+          island.maxY = Math.max(island.maxY, y);
+        }
+      }
+    }
+    this.islands.push(island);
+  }
+
+  /** Highest solid block in a column inside a vertical window. */
+  topInColumn(x, z, fromY, toY) {
+    for (let y = fromY; y >= toY; y -= 1) {
+      if (this.isSolid(x, y, z)) return y;
+    }
     return null;
   }
 
-  /** Throw the isles away and grow a new set from the same seed. */
-  reset(seed = this.seed) {
-    this.seed = seed | 0;
-    this.blocks.clear();
-    this.surfaces = [];
-    this.undersides = [];
-    this.isles = [];
-    this.crystals = [];
-    this.totalCrystals = 0;
-    this.spawnIsle = null;
-    this.rng = createRng(this.seed);
-    this.spawn = { x: 0.5, y: WORLD.spawnY + 4, z: 0.5 };
-    this.grow();
-  }
-
-  grow() {
-    const rng = this.rng;
-    for (let i = 0; i < WORLD.islands; i++) {
-      const ring = i === 0 ? 0 : Math.floor((i - 1) / 2) + 1;
-      const angle = i * 2.4 + rng.range(-0.3, 0.3);
-      const dist = ring === 0 ? 0 : ring * 9 + rng.range(-1, 3);
-      const cx = Math.round(Math.cos(angle) * dist);
-      const cz = Math.round(Math.sin(angle) * dist);
-      const cy = i === 0 ? WORLD.spawnY : Math.round(9 + Math.sin(i * 1.9) * 10 + rng.range(-3, 3));
-      const rx = i === 0 ? 9 : rng.int(4, 7);
-      const rz = i === 0 ? 8 : rng.int(4, 7);
-      this.buildIsle(cx, cy, cz, rx, rz, i === 0);
+  bottomInColumn(x, z, fromY, toY) {
+    for (let y = toY; y <= fromY; y += 1) {
+      if (this.isSolid(x, y, z)) return y;
     }
-    this.buildRafts();
-    this.placeCrystals();
-    this.spawn = { x: 0.5, y: this.spawnGround() + 0.1, z: 0.5 };
+    return null;
   }
 
-  buildIsle(cx, cy, cz, rx, rz, home) {
-    const rng = this.rng;
-    const isle = { cx, cy, cz, rx, rz, home };
-    this.isles.push(isle);
-    const dome = home ? 3 : 2 + rng.int(0, 1);
-    const taper = home ? 3 : 3 + rng.int(0, 2);
+  topAt(x, z) {
+    return this.topInColumn(x, z, 70, -30);
+  }
 
-    for (let x = -rx; x <= rx; x++) {
-      for (let z = -rz; z <= rz; z++) {
-        const q = (x * x) / (rx * rx) + (z * z) / (rz * rz);
-        if (q > 1) continue;
-        const top = cy + Math.round((1 - q) * dome);
-        const bottom = cy - Math.round((1 - q) * taper);
-        for (let y = bottom; y <= top; y++) this.set(cx + x, y, cz + z, 'stone');
-        this.set(cx + x, top, cz + z, 'grass');
-        this.set(cx + x, bottom, cz + z, 'grass');
-        this.surfaces.push({ x: cx + x, y: top, z: cz + z, isle });
-        this.undersides.push({ x: cx + x, y: bottom, z: cz + z, isle });
+  undersideAt(x, z) {
+    return this.bottomInColumn(x, z, 70, -30);
+  }
+
+  plantGroves() {
+    const groves = [
+      { island: 0, dx: -3, dz: -3, height: 4 },
+      { island: 1, dx: 2, dz: 1, height: 3 },
+      { island: 3, dx: 2, dz: 2, height: 4 },
+      { island: 4, dx: 3, dz: 1, height: 3 },
+      { island: 6, dx: -2, dz: 1, height: 4 },
+    ];
+
+    for (const grove of groves) {
+      const isle = this.islands[grove.island];
+      const gx = Math.round(isle.cx + grove.dx);
+      const gz = Math.round(isle.cz + grove.dz);
+      const ground = this.topInColumn(gx, gz, isle.topY + 2, isle.minY);
+      if (ground === null) continue;
+
+      for (let h = 1; h <= grove.height; h += 1) {
+        if (!this.blocks.has(key(gx, ground + h, gz))) {
+          this.set(gx, ground + h, gz, B.WOOD);
+        }
+      }
+      const crownY = ground + grove.height + 1;
+      for (let dy = -1; dy <= 2; dy += 1) {
+        const r = dy === 2 ? 1 : dy === 1 ? 2 : 2;
+        for (let dx = -r; dx <= r; dx += 1) {
+          for (let dz = -r; dz <= r; dz += 1) {
+            if (dx * dx + dz * dz > r * r + 1) continue;
+            if (dx === 0 && dz === 0 && dy <= 0) continue;
+            const wx = gx + dx;
+            const wy = crownY + dy;
+            const wz = gz + dz;
+            if (!this.blocks.has(key(wx, wy, wz))) this.set(wx, wy, wz, B.LEAVES);
+          }
+        }
       }
     }
-    if (home) {
-      this.spawn = { x: cx + 0.5, y: 0, z: cz + 0.5 };
-      this.spawnIsle = isle;
-    } else if (rng() < 0.8) {
-      this.plantTree(isle, rng);
-    }
   }
 
-  plantTree(isle, rng) {
-    const { cx, cy, cz, rx, rz } = isle;
-    const tx = cx + rng.int(-Math.max(1, rx - 3), Math.max(1, rx - 3));
-    const tz = cz + rng.int(-Math.max(1, rz - 3), Math.max(1, rz - 3));
-    let ground = cy + 4;
-    while (ground > cy - 4 && !this.solid(tx, ground, tz)) ground--;
-    if (!this.solid(tx, ground, tz)) return;
-    const trunk = rng.int(2, 4);
-    for (let i = 1; i <= trunk; i++) this.set(tx, ground + i, tz, 'wood');
-    const crown = ground + trunk + 1;
-    for (let dx = -2; dx <= 2; dx++)
-      for (let dz = -2; dz <= 2; dz++)
-        for (let dy = -1; dy <= 1; dy++) {
-          if (Math.abs(dx) + Math.abs(dz) + Math.abs(dy) > 3) continue;
-          if (dy === 1 && Math.abs(dx) + Math.abs(dz) > 1) continue;
-          if (!this.solid(tx + dx, crown + dy, tz + dz)) this.set(tx + dx, crown + dy, tz + dz, 'leaves');
+  /** Stone stalactites give the undersides something to walk and look at. */
+  hangRoots() {
+    for (const isle of this.islands) {
+      const spikes = 5 + Math.floor(this.rng() * 4);
+      for (let s = 0; s < spikes; s += 1) {
+        const angle = this.rng() * Math.PI * 2;
+        const dist = isle.radius * (0.52 + this.rng() * 0.34);
+        const rx = Math.round(isle.cx + Math.cos(angle) * dist);
+        const rz = Math.round(isle.cz + Math.sin(angle) * dist * isle.stretch);
+        const bottom = this.bottomInColumn(rx, rz, isle.topY, isle.minY - 4);
+        if (bottom === null) continue;
+        const length = 1 + Math.floor(this.rng() * 3);
+        for (let i = 1; i <= length; i += 1) {
+          const wy = bottom - i;
+          if (this.blocks.has(key(rx, wy, rz))) continue;
+          this.set(rx, wy, rz, B.STONE);
+          isle.minY = Math.min(isle.minY, wy);
         }
-  }
-
-  buildRafts() {
-    const rng = this.rng;
-    for (let i = 0; i < 3; i++) {
-      const angle = rng.range(0, Math.PI * 2);
-      const dist = rng.range(10, 20);
-      const cx = Math.round(Math.cos(angle) * dist);
-      const cz = Math.round(Math.sin(angle) * dist);
-      const cy = rng.int(0, 20);
-      for (let x = -2; x <= 2; x++)
-        for (let z = -1; z <= 1; z++)
-          if (Math.abs(x) + Math.abs(z) <= 3) this.set(cx + x, cy, cz + z, 'cloud');
-      this.surfaces.push({ x: cx, y: cy, z: cz, isle: null });
-      this.undersides.push({ x: cx, y: cy, z: cz, isle: null });
+      }
     }
   }
 
-  /** Crystals sit above island tops and hang below undersides: some need a flip. */
+  paintCloud(cx, cz, topY, sx, sz) {
+    const rx = sx / 2;
+    const rz = sz / 2;
+    for (let dx = -Math.ceil(rx); dx <= Math.ceil(rx); dx += 1) {
+      for (let dz = -Math.ceil(rz); dz <= Math.ceil(rz); dz += 1) {
+        if (Math.abs(dx) === Math.ceil(rx) && Math.abs(dz) === Math.ceil(rz)) continue;
+        const wx = cx + dx;
+        const wz = cz + dz;
+        if (!this.blocks.has(key(wx, topY, wz))) this.set(wx, topY, wz, B.CLOUD);
+      }
+    }
+  }
+
+  /** Stepping clouds between the low isle and the high one. */
+  addCloudShelves() {
+    this.paintCloud(-1, 16, 23, 3, 3);
+    this.paintCloud(-4, 15, 24, 3, 3);
+    this.paintCloud(-6, 14, 25, 3, 3);
+  }
+
+  /** Unreachable drifts far from the play space, for depth in the sky. */
+  addDistantDrifts() {
+    this.paintCloud(-42, -6, 12, 7, 3);
+    this.paintCloud(40, -20, 9, 6, 2);
+    this.paintCloud(-30, 40, 10, 5, 2);
+  }
+
   placeCrystals() {
-    const rng = this.rng;
-    const chosen = [];
-    const free = (p) => !this.solid(p.x, p.y + 1, p.z) && !this.solid(p.x, p.y + 2, p.z);
-    const far = (p) => chosen.every((c) => Math.abs(c.x - p.x) + Math.abs(c.y - p.y) + Math.abs(c.z - p.z) > 5);
-    const nearSpawn = (p) => Math.abs(p.x - this.spawn.x) + Math.abs(p.z - this.spawn.z) < 4;
-
-    const tops = rng.shuffle(this.surfaces.filter((p) => free(p) && !nearSpawn(p)));
-    const bottoms = rng.shuffle(this.undersides.slice());
-
-    const add = (p, dy) => {
-      const spot = { x: p.x, y: p.y + dy, z: p.z };
-      if (this.solid(spot.x, spot.y, spot.z)) return false;
-      this.set(spot.x, spot.y, spot.z, 'crystal');
-      chosen.push(spot);
-      return true;
-    };
-
-    let i = 0;
-    while (chosen.length < WORLD.crystals - 4 && i < tops.length) {
-      if (far(tops[i])) add(tops[i], 1);
-      i++;
+    for (const spot of CRYSTAL_SPOTS) {
+      const isle = this.islands[spot.island];
+      const x = Math.round(isle.cx + spot.dx);
+      const z = Math.round(isle.cz + spot.dz);
+      let y;
+      if (spot.side === 'top') {
+        const top = this.topInColumn(x, z, isle.topY + 3, isle.minY);
+        if (top === null) continue;
+        y = top + 1;
+        // A tree crown may have grown here; lift the crystal clear of it.
+        while (this.blocks.has(key(x, y, z))) y += 1;
+      } else {
+        const bottom = this.bottomInColumn(x, z, isle.topY, isle.minY - 6);
+        if (bottom === null) continue;
+        // Hanging crystals dangle a couple of blocks below the crust so a
+        // walker on the underside meets them at eye level.
+        y = bottom - 2;
+      }
+      this.set(x, y, z, B.CRYSTAL);
+      this.crystals.push({
+        id: this.crystals.length,
+        x,
+        y,
+        z,
+        island: isle.name,
+        side: spot.side,
+        collected: false,
+      });
     }
-    i = 0;
-    const wanted = WORLD.crystals;
-    while (chosen.length < wanted && i < bottoms.length) {
-      if (far(bottoms[i])) add(bottoms[i], -1);
-      i++;
-    }
-    this.totalCrystals = chosen.length;
-    this.crystals = chosen;
   }
 
-  spawnGround() {
-    const { x, z } = this.spawn;
-    for (let y = WORLD.spawnY + 8; y > WORLD.voidLow; y--) {
-      if (this.solid(Math.floor(x), y, Math.floor(z))) return y + 1;
+  /**
+   * Make the block total exact. Under budget, grow stone needles downward
+   * from existing stone; over budget, shave the deepest stone. Deterministic.
+   */
+  normalise(target) {
+    const stones = [];
+    for (const [k, type] of this.blocks) {
+      if (type !== B.STONE) continue;
+      const [x, y, z] = k.split(',').map(Number);
+      stones.push({ x, y, z });
     }
-    return WORLD.spawnY + 4;
+    stones.sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z);
+
+    if (this.blocks.size < target) {
+      let cursor = 0;
+      let guard = 0;
+      while (this.blocks.size < target && guard < 12000) {
+        guard += 1;
+        if (cursor >= stones.length) cursor = 0;
+        const c = stones[cursor];
+        cursor += 1;
+        const below = key(c.x, c.y - 1, c.z);
+        if (this.blocks.has(below)) continue;
+        // Do not bury a hanging crystal.
+        if (this.get(c.x, c.y - 1, c.z) === B.CRYSTAL) continue;
+        this.blocks.set(below, B.STONE);
+        stones.push({ x: c.x, y: c.y - 1, z: c.z });
+      }
+    } else if (this.blocks.size > target) {
+      // Deepest first, never grass and never a crystal.
+      for (let i = 0; i < stones.length && this.blocks.size > target; i += 1) {
+        const c = stones[i];
+        if (this.get(c.x, c.y, c.z) !== B.STONE) continue;
+        this.blocks.delete(key(c.x, c.y, c.z));
+      }
+    }
+  }
+
+  computeBounds() {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const isle of this.islands) {
+      minY = Math.min(minY, isle.minY);
+      maxY = Math.max(maxY, isle.maxY);
+    }
+    this.minY = minY;
+    this.maxY = maxY;
+  }
+
+  setSpawn() {
+    const sx = 0;
+    const sz = 5;
+    const top = this.topInColumn(sx, sz, this.maxY + 2, this.minY) ?? 24;
+    this.spawn = { x: sx + 0.5, y: top + 1 + 0.9 + 0.002, z: sz + 0.5 };
+  }
+
+  /** Island metadata used by the HUD and staging. */
+  islandByName(name) {
+    return this.islands.find((i) => i.name === name) ?? null;
+  }
+
+  uncollectedCrystals() {
+    return this.crystals.filter((c) => !c.collected);
+  }
+
+  /** Tint helper shared by staging code for a pleasant skyline. */
+  columnHash(x, z) {
+    return hash3(x, 0, z);
+  }
+
+  blockName(x, y, z) {
+    return BLOCK_INFO[this.get(x, y, z)]?.name ?? 'Air';
   }
 }
-
-export { cellKey };

@@ -1,99 +1,196 @@
-// A small self-test for ?test=1: it drives the real game code and prints what held.
+// Skyfall Isles — in-page selftest (?test=1).
+// Thirteen checks cover rendering, the world budget, movement, editing,
+// the gravity twist, crystal scoring, the void, restart and offline loading.
 
-import * as THREE from 'three';
-import { PLAYER, STEP, WORLD } from './config.js';
+import { B, WORLD } from './config.js';
 
-const wait = () => new Promise((resolve) => requestAnimationFrame(() => resolve()));
+const expect = (condition, message) => {
+  if (!condition) throw new Error(message);
+};
 
-export async function run(ctx) {
-  const { world, view, player, state, begin, restart, mine, build, tick } = ctx;
-  const lines = [];
-  const check = (name, ok, extra = '') => lines.push(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' — ' + extra : ''}`);
-  window.addEventListener('error', (event) => lines.push(`FAIL runtime error — ${event.message}`));
+const reset = (game) => {
+  game.beginRun();
+  game.frozen = true;
+  game.cinematic = false;
+};
 
-  await wait();
-  check('webgl context', !!view.renderer.getContext(), `${view.renderer.getContext()?.constructor?.name ?? 'none'}`);
-  check('seeded isles generated', world.blocks.size > 400 && world.isles.length >= 7, `${world.blocks.size} blocks, ${world.isles.length} isles`);
-  check('crystals placed', world.totalCrystals >= 8, `${world.totalCrystals} crystals`);
+const simulate = (game, seconds, cmd = {}) => {
+  const step = 1 / 60;
+  const frames = Math.max(1, Math.round(seconds / step));
+  for (let i = 0; i < frames; i += 1) game.player.update(step, cmd);
+};
 
-  begin(false);
-  await wait();
+export function runSelftest(game) {
+  game.frozen = true;
+  const results = [];
 
-  // walk forward for half a second
-  const start = { ...player.pos };
-  for (let i = 0; i < 30; i++) player.update(STEP, { forward: 1, strafe: 0 }, false);
-  const moved = Math.hypot(player.pos.x - start.x, player.pos.z - start.z);
-  check('walking moves the player', moved > 0.5, `${moved.toFixed(2)} blocks`);
-
-  // aim at a block two blocks ahead and break it
-  view.follow(player, 1);
-  const dir = view.camera.getWorldDirection(new THREE.Vector3());
-  const eye = view.camera.position;
-  const cell = { x: Math.floor(eye.x + dir.x * 2), y: Math.floor(eye.y + dir.y * 2), z: Math.floor(eye.z + dir.z * 2) };
-  world.set(cell.x, cell.y, cell.z, 'stone');
-  view.refresh(cell.x, cell.y, cell.z);
-  await wait();
-  check('a block can be placed in the world', world.solid(cell.x, cell.y, cell.z));
-  mine();
-  check('mining removes the aimed block', !world.solid(cell.x, cell.y, cell.z));
-
-  // build a wall ahead and place one block onto it
-  const wall = [];
-  for (let dy = -1; dy <= 1; dy++)
-    for (let dx = -1; dx <= 1; dx++) {
-      const spot = { x: Math.floor(eye.x + dir.x * 4) + dx, y: Math.floor(eye.y + dir.y * 4) + dy, z: Math.floor(eye.z + dir.z * 4) };
-      world.set(spot.x, spot.y, spot.z, 'stone');
-      wall.push(spot);
+  const check = (name, fn) => {
+    try {
+      const detail = fn();
+      if (detail === false) throw new Error('returned false');
+      results.push({ name, pass: true, detail: typeof detail === 'string' ? detail : 'ok' });
+    } catch (error) {
+      results.push({ name, pass: false, detail: error?.message ?? String(error) });
     }
-  view.refresh(wall[4].x, wall[4].y, wall[4].z);
-  await wait();
-  const before = world.blocks.size;
-  build();
-  check('right click builds a block', world.blocks.size === before + 1, `${before} -> ${world.blocks.size}`);
+  };
 
-  // flip gravity below an isle and land on its underside
-  const hang = world.undersides.find((p) => !world.solid(p.x, p.y - 1, p.z) && !world.solid(p.x, p.y - 2, p.z));
-  player.gravity = -1;
-  player.pos = { x: hang.x + 0.5, y: hang.y - PLAYER.height - 4, z: hang.z + 0.5 };
-  player.vel = { x: 0, y: 0, z: 0 };
-  player.onGround = false;
-  check('flip inverts gravity', player.flip() === true && player.gravity > 0);
-  for (let i = 0; i < 240 && !player.onGround; i++) player.update(STEP, { forward: 0, strafe: 0 }, false);
-  check('falls upward onto an underside', player.onGround && player.pos.y > hang.y - 5, `y ${player.pos.y.toFixed(2)} vs ${hang.y}`);
+  check('WebGL works', () => {
+    game.renderer.render();
+    const gl = game.renderer.renderer.getContext();
+    expect(gl, 'no WebGL context');
+    expect(!gl.isContextLost(), 'context lost');
+    expect(game.renderer.renderer.domElement.width > 0, 'canvas has no width');
+    return `${gl.getParameter(gl.VERSION)}`;
+  });
 
-  // collect a crystal by touching it
-  const crystal = world.crystals.find((c) => world.get(c.x, c.y, c.z) === 'crystal');
-  state.crystals = 0;
-  player.gravity = -1;
-  player.pos = { x: crystal.x + 0.5, y: crystal.y, z: crystal.z + 0.5 };
-  player.vel = { x: 0, y: 0, z: 0 };
-  tick(STEP);
-  check('crystal collected', state.crystals === 1 && !world.solid(crystal.x, crystal.y, crystal.z), `${state.crystals} counted`);
+  check('7 islands / ~3190 blocks', () => {
+    reset(game);
+    expect(game.world.islands.length === WORLD.islandCount, `islands=${game.world.islands.length}`);
+    expect(Math.abs(game.world.count() - WORLD.targetBlocks) <= 40, `blocks=${game.world.count()}`);
+    return `${game.world.islands.length} islands, ${game.world.count()} blocks`;
+  });
 
-  // fall into the void and lose a life
-  const lives = player.lives;
-  player.pos.y = WORLD.voidLow - 3;
-  tick(STEP);
-  check('void costs a life', player.lives === lives - 1, `${lives} -> ${player.lives}`);
+  check('10 sky-crystals', () => {
+    expect(game.world.crystals.length === 10, `crystals=${game.world.crystals.length}`);
+    const tops = game.world.crystals.filter((c) => c.side === 'top').length;
+    const unders = game.world.crystals.filter((c) => c.side === 'under').length;
+    expect(tops === 6 && unders === 4, `tops=${tops} unders=${unders}`);
+    return '6 on tops, 4 hanging under';
+  });
 
-  // restart
-  restart();
-  check('restart begins a fresh run', state.phase === 'play' && state.crystals === 0 && player.lives === 3 && world.totalCrystals === 10);
+  check('walking', () => {
+    reset(game);
+    const p = game.player;
+    p.teleport(game.world.spawn.x, game.world.spawn.y, game.world.spawn.z);
+    p.setLook(0, 0);
+    const start = { x: p.pos.x, z: p.pos.z };
+    simulate(game, 1.0, { forward: true });
+    const moved = Math.hypot(p.pos.x - start.x, p.pos.z - start.z);
+    expect(moved > 2.0, `moved ${moved.toFixed(2)} blocks`);
+    expect(p.onGround, 'left the ground while walking');
+    return `walked ${moved.toFixed(2)} blocks`;
+  });
 
-  // offline check
-  const remote = performance
-    .getEntriesByType('resource')
-    .map((entry) => entry.name)
-    .filter((name) => !name.startsWith(location.origin) && !name.startsWith('data:'));
-  const total = performance.getEntriesByType('resource').length;
-  check('zero network requests', remote.length === 0, `${total} local files, ${remote.length} remote`);
+  check('placing', () => {
+    reset(game);
+    const top = game.world.topAt(2, 2);
+    expect(top !== null, 'no surface at test column');
+    const y = top + 1;
+    const placed = game.placeBlockAt(2, y, 2, B.STONE);
+    expect(placed, 'placeBlockAt refused');
+    expect(game.world.get(2, y, 2) === B.STONE, 'block missing after placement');
+    return `placed slate at 2,${y},2`;
+  });
 
-  const text = lines.join('\n');
-  const panel = document.createElement('pre');
-  panel.id = 'selftest';
-  panel.style.cssText = 'position:fixed;left:0;top:0;z-index:99;background:#000;color:#9f9;font-size:13px;padding:8px;margin:0';
-  panel.textContent = text;
-  document.body.append(panel);
-  document.title = `SELFTEST ${lines.filter((l) => l.startsWith('FAIL')).length} fail`;
-  console.log(text);
+  check('mining', () => {
+    reset(game);
+    const top = game.world.topAt(2, 2);
+    const y = top + 1;
+    expect(game.placeBlockAt(2, y, 2, B.STONE), 'could not prepare a block to mine');
+    const mined = game.mineBlockAt(2, y, 2);
+    expect(mined, 'mineBlockAt refused');
+    expect(game.world.get(2, y, 2) === B.AIR, 'block still there after mining');
+    return 'mined the placed block';
+  });
+
+  check('building', () => {
+    reset(game);
+    const top = game.world.topAt(3, 3);
+    expect(top !== null, 'no surface at build column');
+    const before = game.world.count();
+    for (let h = 1; h <= 3; h += 1) {
+      expect(game.placeBlockAt(3, top + h, 3, h === 1 ? B.STONE : B.WOOD), `refused block ${h}`);
+    }
+    const added = game.world.count() - before;
+    expect(added === 3, `added=${added}`);
+    return 'built a three-block tower';
+  });
+
+  check('flip inverts gravity', () => {
+    reset(game);
+    game.setGravity(true);
+    expect(game.player.gravitySign === 1, `gravitySign=${game.player.gravitySign}`);
+    expect(game.player.flipped, 'player.flipped is false');
+    expect(!document.getElementById('banner').classList.contains('hidden'), 'banner hidden');
+    return 'gravity sign +1, banner shown';
+  });
+
+  check('falling up lands on an underside', () => {
+    reset(game);
+    const column = { x: 0, z: 0 };
+    const bottom = game.world.undersideAt(column.x, column.z);
+    expect(bottom !== null, 'no underside in column');
+    game.player.teleport(column.x + 0.5, bottom - 3.4, column.z + 0.5);
+    game.setGravity(true);
+    simulate(game, 2.5);
+    const expected = bottom - 0.9;
+    expect(game.player.onGround, 'never landed');
+    expect(Math.abs(game.player.pos.y - expected) < 0.2, `y=${game.player.pos.y.toFixed(2)} want ${expected.toFixed(2)}`);
+    expect(game.player.pos.y < bottom, 'not below the island');
+    return `landed at y=${game.player.pos.y.toFixed(2)} under block ${bottom}`;
+  });
+
+  check('crystal counted', () => {
+    reset(game);
+    const crystal = game.world.crystals[0];
+    game.player.teleport(crystal.x + 0.5, crystal.y + 0.5, crystal.z + 0.5);
+    game.collectNearby();
+    expect(game.crystalsFound === 1, `count=${game.crystalsFound}`);
+    expect(crystal.collected, 'crystal not marked collected');
+    expect(game.world.get(crystal.x, crystal.y, crystal.z) === B.AIR, 'crystal block remains');
+    expect(document.getElementById('crystal-count').textContent === '1', 'HUD counter did not update');
+    return 'counter 1/10, block removed, HUD updated';
+  });
+
+  check('void costs a life', () => {
+    reset(game);
+    const lives = game.lives;
+    game.player.teleport(0, WORLD.voidY - 6, 0);
+    expect(game.checkVoid(), 'void was not detected');
+    expect(game.lives === lives - 1, `lives=${game.lives}`);
+    expect(game.player.pos.y > 20, `respawn y=${game.player.pos.y}`);
+    return `life ${lives} -> ${game.lives}, respawned at spawn`;
+  });
+
+  check('restart works', () => {
+    game.crystalsFound = 6;
+    game.lives = 1;
+    game.timeLeft = 8;
+    game.restart();
+    game.frozen = true;
+    expect(game.state === 'playing', `state=${game.state}`);
+    expect(game.crystalsFound === 0, `crystals=${game.crystalsFound}`);
+    expect(game.lives === 3, `lives=${game.lives}`);
+    expect(game.timeLeft === 300, `time=${game.timeLeft}`);
+    expect(game.world.count() === 3190, `blocks=${game.world.count()}`);
+    expect(game.world.crystals.every((c) => !c.collected), 'crystals not reset');
+    return '0/10, 3 lives, 05:00, fresh world';
+  });
+
+  check('zero network requests', () => {
+    const remote = performance
+      .getEntriesByType('resource')
+      .map((entry) => entry.name)
+      .filter((name) => /^https?:/i.test(name));
+    expect(remote.length === 0, `remote resources: ${remote.join(', ')}`);
+    expect((window.__remoteRequests || 0) === 0, `fetch/XHR calls: ${window.__remoteRequests}`);
+    return `${performance.getEntriesByType('resource').length} local files, 0 remote`;
+  });
+
+  const passed = results.filter((r) => r.pass).length;
+  const total = results.length;
+  const summary = `SELFTEST ${passed}/${total} ${passed === total ? 'PASS' : 'FAIL'}`;
+
+  const panel = document.getElementById('selftest');
+  panel.classList.remove('hidden');
+  document.getElementById('selftest-summary').textContent = summary;
+  document.getElementById('selftest-log').textContent = results
+    .map((r, i) => `${String(i + 1).padStart(2, '0')}. ${r.pass ? 'PASS' : 'FAIL'}  ${r.name} — ${r.detail}`)
+    .join('\n');
+
+  for (const r of results) console.log(`[selftest] ${r.pass ? 'PASS' : 'FAIL'} ${r.name}: ${r.detail}`);
+  console.log(`[selftest] ${summary}`);
+
+  window.__selftest = { passed, total, results, summary };
+  return window.__selftest;
 }

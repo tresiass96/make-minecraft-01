@@ -1,30 +1,30 @@
 [
   {
     "file": "01-cover.jpg",
-    "shot": "start",
+    "shot": "cover",
     "seed": 7,
-    "url": "game/index.html?shot=start&seed=7",
-    "what": "Title screen over the dusk sky: Skyfall Isles, the F-flip promise, the controls line and Enter the isles."
+    "url": "game/index.html?shot=cover&seed=7",
+    "what": "Title screen over the dusk archipelago at 1280x720: Skyfall Isles, the F-invert promise, the controls, and Enter the isles. The look-around hint is hidden in staged shots."
   },
   {
     "file": "02-play.jpg",
     "shot": "play",
     "seed": 7,
     "url": "game/index.html?shot=play&seed=7",
-    "what": "Play: HUD at 3/10 crystals, 3 lives and the 03:33 clock, home isle underfoot, another isle floating above and a sky-crystal at the crosshair."
+    "what": "Play: HUD at 3/10 crystals (three pips lit), 3 lives and 03:33, a glowing sky-crystal shard on Hearthstone, a placed sod/timber platform on the lip, trees and neighbouring isles under the dusk sky."
   },
   {
     "file": "03-flip.jpg",
     "shot": "flip",
     "seed": 7,
     "url": "game/index.html?shot=flip&seed=7",
-    "what": "Gravity inverted: the walker hangs from an isle underside, camera rolled, GRAVITY INVERTED badge on, 5/10 crystals and three minutes left."
+    "what": "Gravity inverted: the walker stands on Hollow Crown's underside in open air, camera rolled, a hanging crystal cluster dangling past the crust, GRAVITY INVERTED banner, 5/10 crystals and 03:00."
   },
   {
     "file": "04-end.jpg",
     "shot": "end",
     "seed": 7,
     "url": "game/index.html?shot=end&seed=7",
-    "what": "Win screen: 'Every crystal home', 10/10 crystals, 01:36 on the clock, 3 lives left, and the Fly again restart button."
+    "what": "Win screen: 'Every crystal home', 10/10 crystals, 01:36 left on the clock, 3 lives kept, and Play again over the dusk isles."
   }
 ]

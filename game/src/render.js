@@ -1,266 +1,347 @@
-// Rendering: dusk sky, sunset light, chunked block meshes and the crystal sparks.
+// Skyfall Isles — three.js scene, dusk sky and voxel mesher.
+// The world is rendered as two merged meshes (opaque blocks and glowing
+// crystals) so a few thousand blocks cost only a couple of draw calls.
 
 import * as THREE from 'three';
-import { BLOCKS, FACE_SHADE, PALETTE, WORLD } from './config.js';
-import { grainAt } from './rng.js';
-
-const SIZE = WORLD.chunk;
-const HALF_PI = Math.PI / 2;
+import { B, BLOCK_INFO, PLAYER } from './config.js';
+import { hash3, makeRng } from './rng.js';
 
 const FACES = [
-  { shade: FACE_SHADE.top, normal: [0, 1, 0], quad: [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]] },
-  { shade: FACE_SHADE.bottom, normal: [0, -1, 0], quad: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]] },
-  { shade: FACE_SHADE.x, normal: [1, 0, 0], quad: [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]] },
-  { shade: FACE_SHADE.x, normal: [-1, 0, 0], quad: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]] },
-  { shade: FACE_SHADE.z, normal: [0, 0, 1], quad: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]] },
-  { shade: FACE_SHADE.z, normal: [0, 0, -1], quad: [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]] },
+  { dir: [1, 0, 0], corners: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], shade: 0.86 },
+  { dir: [-1, 0, 0], corners: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], shade: 0.76 },
+  { dir: [0, 1, 0], corners: [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]], shade: 1.0 },
+  { dir: [0, -1, 0], corners: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], shade: 0.78 },
+  { dir: [0, 0, 1], corners: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], shade: 0.93 },
+  { dir: [0, 0, -1], corners: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], shade: 0.72 },
 ];
 
-function hexToRgb(hex) {
-  const n = parseInt(hex.slice(1), 16);
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
-}
+const SKY_VERT = `
+  varying vec3 vDir;
+  void main() {
+    vec4 world = modelMatrix * vec4(position, 1.0);
+    vDir = normalize(world.xyz);
+    gl_Position = projectionMatrix * viewMatrix * world;
+  }
+`;
 
-const TINT = Object.fromEntries(Object.entries(BLOCKS).map(([kind, def]) => [kind, hexToRgb(def.color)]));
-const chunkKey = (x, y, z) => `${Math.floor(x / SIZE)},${Math.floor(y / SIZE)},${Math.floor(z / SIZE)}`;
+const SKY_FRAG = `
+  varying vec3 vDir;
+  void main() {
+    float h = clamp(vDir.y, -1.0, 1.0);
+    vec3 below = vec3(0.22, 0.17, 0.30);
+    vec3 horizon = vec3(0.98, 0.52, 0.36);
+    vec3 rose = vec3(0.62, 0.34, 0.48);
+    vec3 zenith = vec3(0.08, 0.07, 0.18);
+    vec3 col = mix(below, horizon, smoothstep(-0.35, 0.02, h));
+    col = mix(col, rose, smoothstep(0.0, 0.22, h));
+    col = mix(col, zenith, smoothstep(0.18, 0.85, h));
+    vec3 sunDir = normalize(vec3(-0.62, 0.10, -0.78));
+    float glow = pow(max(dot(vDir, sunDir), 0.0), 14.0);
+    col += vec3(1.0, 0.58, 0.28) * glow * 0.55;
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
 
-function skyTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 2;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, PALETTE.skyTop);
-  grad.addColorStop(0.55, PALETTE.skyMid);
-  grad.addColorStop(1, PALETTE.skyLow);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 2, 256);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-export class View {
-  constructor(world, canvas) {
-    this.world = world;
-    this.canvas = canvas;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+export class WorldRenderer {
+  constructor(container) {
+    this.container = container;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+    this.renderer.setSize(container.clientWidth || 1280, container.clientHeight || 720);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.domElement.className = 'game-canvas';
+    container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = skyTexture();
-    this.scene.fog = new THREE.Fog(new THREE.Color(PALETTE.fog), 46, 150);
+    this.scene.fog = new THREE.Fog(0x3b2f4d, 70, 210);
+    this.camera = new THREE.PerspectiveCamera(64, 16 / 9, 0.08, 900);
 
-    this.camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.08, 420);
-    this.camera.rotation.order = 'YXZ';
-
-    this.scene.add(new THREE.HemisphereLight(0xffd9c0, 0x6a5a7d, 1.35));
-    const sun = new THREE.DirectionalLight(0xffd2a8, 1.15);
-    sun.position.set(38, 52, -24);
-    this.scene.add(sun);
-    const rim = new THREE.DirectionalLight(0x8f7bff, 0.45);
-    rim.position.set(-30, -40, 18);
-    this.scene.add(rim);
-
-    this.stars = this.makeStars();
-    this.scene.add(this.stars);
-
-    this.solidMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
-    this.glowMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
-
-    this.terrain = new THREE.Group();
-    this.scene.add(this.terrain);
-
-    this.sparks = new THREE.Group();
-    this.scene.add(this.sparks);
-    this.sparkMeshes = new Map();
-
-    this.chunks = new Map();
-    this.clock = 0;
-    this.buildAll();
-
-    window.addEventListener('resize', () => {
-      this.camera.aspect = window.innerWidth / window.innerHeight;
-      this.camera.updateProjectionMatrix();
-      this.renderer.setSize(window.innerWidth, window.innerHeight, false);
-    });
+    this.skyGroup = new THREE.Group();
+    this.scene.add(this.skyGroup);
+    this.buildSky();
+    this.buildLights();
+    this.buildCrystals();
+    this.world = null;
+    this.solidMesh = null;
+    this.crystalMesh = null;
+    this.time = 0;
+    this.resize();
   }
 
-  makeStars() {
-    const count = 260;
-    const positions = new Float32Array(count * 3);
-    for (let i = 0; i < count; i++) {
-      const a = grainAt(i, 7, 3) * Math.PI * 2;
-      const b = grainAt(i, 11, 5) * Math.PI - HALF_PI;
-      const r = 120 + grainAt(i, 2, 9) * 90;
-      positions[i * 3] = Math.cos(a) * Math.cos(b) * r;
-      positions[i * 3 + 1] = Math.sin(b) * r;
-      positions[i * 3 + 2] = Math.sin(a) * Math.cos(b) * r;
+  buildSky() {
+    const sky = new THREE.Mesh(
+      new THREE.SphereGeometry(480, 32, 20),
+      new THREE.ShaderMaterial({
+        vertexShader: SKY_VERT,
+        fragmentShader: SKY_FRAG,
+        side: THREE.BackSide,
+        depthWrite: false,
+        fog: false,
+      }),
+    );
+    sky.frustumCulled = false;
+    this.skyGroup.add(sky);
+    this.sky = sky;
+
+    const rng = makeRng(9173);
+    const starPositions = [];
+    for (let i = 0; i < 620; i += 1) {
+      const y = 0.06 + rng() * 0.94;
+      const radius = Math.sqrt(1 - y * y);
+      const theta = rng() * Math.PI * 2;
+      const scale = 430 + rng() * 30;
+      starPositions.push(
+        Math.cos(theta) * radius * scale,
+        y * scale,
+        Math.sin(theta) * radius * scale,
+      );
     }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    const mat = new THREE.PointsMaterial({ color: 0xfff0dd, size: 0.9, sizeAttenuation: true, transparent: true, opacity: 0.75, fog: false });
-    return new THREE.Points(geo, mat);
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPositions, 3));
+    this.stars = new THREE.Points(
+      starGeo,
+      new THREE.PointsMaterial({
+        color: 0xfff3dc,
+        size: 1.7,
+        sizeAttenuation: false,
+        transparent: true,
+        opacity: 0.82,
+        depthWrite: false,
+        fog: false,
+      }),
+    );
+    this.stars.frustumCulled = false;
+    this.skyGroup.add(this.stars);
+
+    const sun = new THREE.Mesh(
+      new THREE.SphereGeometry(11, 24, 16),
+      new THREE.MeshBasicMaterial({ color: 0xffc07a, fog: false }),
+    );
+    sun.position.set(-260, 42, -330);
+    this.skyGroup.add(sun);
+
+    const sea = new THREE.Mesh(
+      new THREE.CircleGeometry(460, 64),
+      new THREE.MeshBasicMaterial({ color: 0x6d5a88, transparent: true, opacity: 0.42, fog: false, depthWrite: false }),
+    );
+    sea.rotation.x = -Math.PI / 2;
+    sea.position.y = -48;
+    this.scene.add(sea);
+    this.voidSea = sea;
+
+    const motePositions = [];
+    const motes = makeRng(5521);
+    for (let i = 0; i < 320; i += 1) {
+      motePositions.push((motes() - 0.5) * 120, 4 + motes() * 58, (motes() - 0.5) * 120);
+    }
+    const moteGeo = new THREE.BufferGeometry();
+    moteGeo.setAttribute('position', new THREE.Float32BufferAttribute(motePositions, 3));
+    this.motes = new THREE.Points(
+      moteGeo,
+      new THREE.PointsMaterial({
+        color: 0xffd9a8,
+        size: 0.16,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+        sizeAttenuation: true,
+        fog: true,
+      }),
+    );
+    this.scene.add(this.motes);
   }
 
-  /** Drop every block mesh and crystal spark, then build afresh. */
-  reset() {
-    for (const { solid, glow } of this.chunks.values()) {
-      this.terrain.remove(solid, glow);
-      solid.geometry.dispose();
-      glow.geometry.dispose();
-    }
-    this.chunks.clear();
-    for (const mesh of this.sparkMeshes.values()) {
-      this.sparks.remove(mesh);
-      mesh.geometry.dispose();
-      mesh.material.dispose();
-    }
-    this.sparkMeshes.clear();
-    this.buildAll();
+  buildLights() {
+    // A broad dusk hemisphere lifts both the grass and the island undersides.
+    this.hemi = new THREE.HemisphereLight(0xc4b4ff, 0x7a6390, 1.15);
+    this.hemi.position.set(0, 60, 0);
+    this.scene.add(this.hemi);
+
+    this.ambient = new THREE.AmbientLight(0x9b8fb8, 0.5);
+    this.scene.add(this.ambient);
+
+    this.sunLight = new THREE.DirectionalLight(0xffb98a, 1.35);
+    this.sunLight.position.set(-70, 95, -55);
+    this.scene.add(this.sunLight);
+
+    // Cool light from below keeps the signature undersides readable.
+    this.fill = new THREE.DirectionalLight(0x8fa6e8, 0.9);
+    this.fill.position.set(60, -40, 50);
+    this.scene.add(this.fill);
   }
 
-  buildAll() {
-    const seen = new Set();
-    for (const key of this.world.blocks.keys()) {
-      const [x, y, z] = key.split(',').map(Number);
-      seen.add(chunkKey(x, y, z));
-    }
-    for (const key of seen) this.buildChunk(key);
+  buildCrystals() {
+    this.crystalDecor = new THREE.Group();
+    this.scene.add(this.crystalDecor);
+    this.crystalLights = [];
   }
 
-  /** Rebuild the chunks around an edited cell. */
-  refresh(x, y, z) {
-    const keys = new Set([chunkKey(x, y, z)]);
-    for (const d of [-1, 1]) {
-      keys.add(chunkKey(x + d, y, z));
-      keys.add(chunkKey(x, y + d, z));
-      keys.add(chunkKey(x, y, z + d));
-    }
-    for (const key of keys) if (this.chunks.has(key) || this.chunkHasBlocks(key)) this.buildChunk(key);
+  setWorld(world) {
+    this.world = world;
+    this.rebuild();
   }
 
-  chunkHasBlocks(key) {
-    const [cx, cy, cz] = key.split(',').map(Number);
-    const x0 = cx * SIZE, y0 = cy * SIZE, z0 = cz * SIZE;
-    for (let x = x0; x < x0 + SIZE; x++)
-      for (let y = y0; y < y0 + SIZE; y++)
-        for (let z = z0; z < z0 + SIZE; z++) if (this.world.solid(x, y, z)) return true;
-    return false;
-  }
-
-  buildChunk(key) {
-    const old = this.chunks.get(key);
-    if (old) {
-      this.terrain.remove(old.solid, old.glow);
-      old.solid.geometry.dispose();
-      old.glow.geometry.dispose();
-      this.chunks.delete(key);
+  rebuild() {
+    const world = this.world;
+    if (!world) return;
+    if (this.solidMesh) {
+      this.scene.remove(this.solidMesh);
+      this.solidMesh.geometry.dispose();
     }
+    if (this.crystalMesh) {
+      this.scene.remove(this.crystalMesh);
+      this.crystalMesh.geometry.dispose();
+    }
+    this.clearCrystalDecor();
 
-    const [cx, cy, cz] = key.split(',').map(Number);
-    const sx = cx * SIZE, sy = cy * SIZE, sz = cz * SIZE;
-    const solid = { pos: [], col: [], nor: [] };
-    const glow = { pos: [], col: [], nor: [] };
+    const solid = { pos: [], norm: [], color: [] };
+    const crystal = { pos: [], norm: [], color: [] };
 
-    for (let x = sx; x < sx + SIZE; x++) {
-      for (let y = sy; y < sy + SIZE; y++) {
-        for (let z = sz; z < sz + SIZE; z++) {
-          const kind = this.world.get(x, y, z);
-          if (!kind) continue;
-          const tint = TINT[kind];
-          const bright = 0.9 + grainAt(x, y, z) * 0.2;
-          const bucket = kind === 'crystal' ? glow : solid;
+    for (const [entry, type] of world.blocks) {
+      if (type === B.AIR) continue;
+      // Crystals are drawn as faceted shard clusters in addCrystalDecor, not
+      // as cube faces: they should read as something you collect, not build.
+      if (type === B.CRYSTAL) continue;
+      const [x, y, z] = entry.split(',').map(Number);
+      const info = BLOCK_INFO[type];
+      if (!info) continue;
+      const isCrystal = type === B.CRYSTAL;
+      const bucket = isCrystal ? crystal : solid;
+      const variation = 0.93 + (hash3(x, y, z) % 100) / 100 * 0.11;
 
-          for (const face of FACES) {
-            if (this.world.solid(x + face.normal[0], y + face.normal[1], z + face.normal[2])) continue;
-            const shade = face.shade * bright;
-            // Two triangles per quad: 0-1-2 and 0-2-3, so the face is solid, not shards.
-            for (const index of [0, 1, 2, 0, 2, 3]) {
-              const [dx, dy, dz] = face.quad[index];
-              bucket.pos.push(x + dx, y + dy, z + dz);
-              bucket.nor.push(face.normal[0], face.normal[1], face.normal[2]);
-              bucket.col.push(
-                Math.min(1, tint[0] * shade),
-                Math.min(1, tint[1] * shade),
-                Math.min(1, tint[2] * shade),
-              );
-            }
-          }
+      for (const face of FACES) {
+        const nx = x + face.dir[0];
+        const ny = y + face.dir[1];
+        const nz = z + face.dir[2];
+        const neighbour = world.get(nx, ny, nz);
+        if (isCrystal) {
+          if (neighbour !== B.AIR) continue;
+        } else if (neighbour !== B.AIR && neighbour !== B.CRYSTAL) {
+          continue;
+        }
+
+        let base;
+        if (isCrystal) base = info.top;
+        else if (face.dir[1] === 1) base = info.top;
+        else if (face.dir[1] === -1) base = info.bottom;
+        else base = info.side;
+
+        const tint = face.shade * variation;
+        const r = Math.min(1, base[0] * tint);
+        const g = Math.min(1, base[1] * tint);
+        const bl = Math.min(1, base[2] * tint);
+
+        const c = face.corners;
+        for (const idx of [0, 1, 2, 0, 2, 3]) {
+          bucket.pos.push(x + c[idx][0], y + c[idx][1], z + c[idx][2]);
+          bucket.norm.push(face.dir[0], face.dir[1], face.dir[2]);
+          bucket.color.push(r, g, bl);
         }
       }
     }
 
-    const solidMesh = this.meshFrom(solid, this.solidMat);
-    const glowMesh = this.meshFrom(glow, this.glowMat);
-    this.terrain.add(solidMesh, glowMesh);
-    this.chunks.set(key, { solid: solidMesh, glow: glowMesh });
+    this.solidMesh = this.meshFrom(solid, new THREE.MeshLambertMaterial({ vertexColors: true }));
+    this.crystalMesh = this.meshFrom(
+      crystal,
+      new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.96, toneMapped: false }),
+    );
+    this.scene.add(this.solidMesh);
+    this.scene.add(this.crystalMesh);
+
+    this.addCrystalDecor();
   }
 
   meshFrom(data, material) {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(data.pos, 3));
-    geo.setAttribute('normal', new THREE.Float32BufferAttribute(data.nor, 3));
-    geo.setAttribute('color', new THREE.Float32BufferAttribute(data.col, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(data.norm, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(data.color, 3));
+    geo.computeBoundingSphere();
     const mesh = new THREE.Mesh(geo, material);
-    mesh.frustumCulled = true;
+    mesh.frustumCulled = false;
     return mesh;
   }
 
-  addCrystal(x, y, z) {
-    const mesh = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.78, 0),
-      new THREE.MeshBasicMaterial({ color: 0x9feeff, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false }),
-    );
-    mesh.position.set(x + 0.5, y + 0.5, z + 0.5);
-    this.sparks.add(mesh);
-    this.sparkMeshes.set(`${x},${y},${z}`, mesh);
+  clearCrystalDecor() {
+    for (const child of [...this.crystalDecor.children]) {
+      this.crystalDecor.remove(child);
+      child.geometry?.dispose();
+      child.material?.dispose();
+    }
+    for (const light of this.crystalLights) this.scene.remove(light);
+    this.crystalLights = [];
   }
 
-  removeCrystal(x, y, z) {
-    const key = `${x},${y},${z}`;
-    const mesh = this.sparkMeshes.get(key);
-    if (!mesh) return;
-    this.sparks.remove(mesh);
-    mesh.geometry.dispose();
-    mesh.material.dispose();
-    this.sparkMeshes.delete(key);
-  }
+  addCrystalDecor() {
+    if (!this.world) return;
+    const shardMat = new THREE.MeshBasicMaterial({ color: 0x8ef4ff, transparent: true, opacity: 0.94, toneMapped: false });
+    for (const crystal of this.world.uncollectedCrystals()) {
+      const cx = crystal.x + 0.5;
+      const cy = crystal.y + 0.5;
+      const cz = crystal.z + 0.5;
+      const shard = new THREE.Mesh(new THREE.OctahedronGeometry(0.5, 0), shardMat.clone());
+      shard.position.set(cx, cy, cz);
+      shard.userData.baseY = cy;
+      shard.userData.phase = crystal.id * 1.7;
+      this.crystalDecor.add(shard);
 
-  syncCrystals() {
-    for (const p of this.world.crystals ?? []) {
-      const key = `${p.x},${p.y},${p.z}`;
-      if (this.world.get(p.x, p.y, p.z) === 'crystal' && !this.sparkMeshes.has(key)) this.addCrystal(p.x, p.y, p.z);
+      // Two smaller shards dangle beside hanging crystals, so an underside
+      // reads as a cluster of crystals rather than one lonely cube.
+      if (crystal.side === 'under') {
+        for (const [ox, oy, oz, size] of [[0.85, -0.5, 0.35, 0.26], [-0.7, -0.7, -0.3, 0.2]]) {
+          const drip = new THREE.Mesh(new THREE.OctahedronGeometry(size, 0), shardMat.clone());
+          drip.position.set(cx + ox, cy + oy, cz + oz);
+          drip.userData.baseY = cy + oy;
+          drip.userData.phase = crystal.id * 1.7 + ox * 3;
+          this.crystalDecor.add(drip);
+        }
+      }
+
+      const light = new THREE.PointLight(0x8ef4ff, 3, 9, 2);
+      light.position.set(cx, cy, cz);
+      this.scene.add(light);
+      this.crystalLights.push(light);
     }
   }
 
-  follow(player, dt) {
-    const target = player.eyeY;
-    this.eye = this.eye === undefined ? target : this.eye + (target - this.eye) * Math.min(1, dt * 14);
-    this.camera.position.set(player.pos.x, this.eye, player.pos.z);
-    const roll = player.flipped ? Math.PI : 0;
-    this.camera.rotation.set(player.pitch, player.yaw, roll);
-  }
-
-  placeCamera(pos, yaw, pitch, roll = 0) {
-    this.camera.position.copy(pos);
-    this.camera.rotation.set(pitch, yaw, roll);
-  }
-
-  animate(dt) {
-    this.clock += dt;
-    for (const mesh of this.sparkMeshes.values()) {
-      mesh.rotation.y += dt * 1.4;
-      mesh.rotation.x += dt * 0.6;
-      mesh.position.y += Math.sin(this.clock * 2 + mesh.position.x) * dt * 0.25;
+  update(dt, time) {
+    this.time = time;
+    this.crystalDecor.rotation.y = 0;
+    for (const shard of this.crystalDecor.children) {
+      shard.rotation.y = time * 1.1 + shard.userData.phase;
+      shard.rotation.x = Math.sin(time * 0.7 + shard.userData.phase) * 0.25;
+      shard.position.y = shard.userData.baseY + Math.sin(time * 1.6 + shard.userData.phase) * 0.08;
     }
-    this.stars.rotation.y += dt * 0.006;
+    if (this.stars) this.stars.rotation.y = time * 0.004;
+    if (this.motes) this.motes.rotation.y = time * 0.012;
+    if (this.skyGroup) this.skyGroup.rotation.y = time * 0.003;
   }
 
   render() {
     this.renderer.render(this.scene, this.camera);
   }
-}
 
-export const COLORS = { glow: PALETTE.glow };
+  resize() {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / Math.max(1, h);
+    this.camera.updateProjectionMatrix();
+  }
+
+  /** Aim the camera from a player-like state. */
+  aimCamera(pos, yaw, pitch, gravitySign, eye = PLAYER.eyeOffset) {
+    const eyeY = pos.y - gravitySign * eye;
+    this.camera.position.set(pos.x, eyeY, pos.z);
+    const cp = Math.cos(pitch);
+    const dir = new THREE.Vector3(
+      Math.sin(yaw) * cp,
+      -gravitySign * Math.sin(pitch),
+      -Math.cos(yaw) * cp,
+    );
+    this.camera.up.set(0, -gravitySign, 0);
+    this.camera.lookAt(this.camera.position.clone().add(dir));
+  }
+}

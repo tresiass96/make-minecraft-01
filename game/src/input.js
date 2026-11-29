@@ -1,96 +1,93 @@
-// Keyboard, mouse and pointer lock: looking around, breaking and placing blocks.
+// Skyfall Isles — keyboard, mouse and pointer-lock input.
+// The game reads a simple command object each frame; action keys are
+// callbacks so mining, placing and gravity flips fire exactly once.
 
-import { PLAYER } from './config.js';
+const BLOCK_KEYS = ['Digit1', 'Digit2', 'Digit3'];
 
-const LOOK = 0.0022;
-
-/** March along the view ray and return the first solid cell and the empty cell before it. */
-export function raycast(camera, world, reach = PLAYER.reach) {
-  const dir = camera.getWorldDirection(camera.__dir ?? (camera.__dir = camera.position.clone()));
-  const origin = camera.position;
-  const step = 0.05;
-  let prev = null;
-  for (let t = step; t <= reach; t += step) {
-    const x = Math.floor(origin.x + dir.x * t);
-    const y = Math.floor(origin.y + dir.y * t);
-    const z = Math.floor(origin.z + dir.z * t);
-    if (world.solid(x, y, z)) return { hit: { x, y, z }, prev, distance: t };
-    prev = { x, y, z };
-  }
-  return null;
-}
-
-export class Controls {
-  constructor(canvas, hooks) {
+export class Input {
+  constructor(canvas, handlers = {}) {
     this.canvas = canvas;
-    this.hooks = hooks;
+    this.handlers = handlers;
     this.keys = new Set();
-    this.flipQueued = false;
-    this.jumpQueued = false;
-    this.hotbarQueued = -1;
     this.locked = false;
+    this.enabled = false;
 
-    window.addEventListener('keydown', (event) => {
+    this.onKeyDown = (event) => {
+      if (!this.enabled) return;
+      if (event.code === 'Space' || event.code.startsWith('Arrow')) event.preventDefault();
       if (event.repeat) return;
       this.keys.add(event.code);
-      if (event.code === 'KeyF') this.flipQueued = true;
-      if (event.code === 'Space') {
-        this.jumpQueued = true;
-        event.preventDefault();
-      }
-      if (event.code.startsWith('Digit')) {
-        const index = Number(event.code.slice(5)) - 1;
-        if (index >= 0 && index < 3) this.hotbarQueued = index;
-      }
-      if (event.code === 'KeyR') this.hooks.onRestart?.();
-    });
 
-    window.addEventListener('keyup', (event) => this.keys.delete(event.code));
-    window.addEventListener('blur', () => this.keys.clear());
+      if (event.code === 'KeyF') this.handlers.onFlip?.();
+      if (BLOCK_KEYS.includes(event.code)) this.handlers.onSelect?.(BLOCK_KEYS.indexOf(event.code));
+      if (event.code === 'Enter') this.handlers.onEnter?.();
+      if (event.code === 'KeyR') this.handlers.onRestart?.();
+    };
 
-    document.addEventListener('pointerlockchange', () => {
-      this.locked = document.pointerLockElement === this.canvas;
-      this.hooks.onLockChange?.(this.locked);
-    });
+    this.onKeyUp = (event) => {
+      this.keys.delete(event.code);
+    };
 
-    this.canvas.addEventListener('mousedown', (event) => {
+    this.onMouseMove = (event) => {
+      if (!this.locked) return;
+      this.handlers.onLook?.(event.movementX || 0, event.movementY || 0);
+    };
+
+    this.onMouseDown = (event) => {
+      if (!this.enabled || event.target !== this.canvas) return;
       if (!this.locked) {
-        if (this.hooks.onLockRequest?.() !== false) this.canvas.requestPointerLock();
+        this.requestLock();
         return;
       }
-      if (event.button === 0) this.hooks.onBreak?.();
-      if (event.button === 2) this.hooks.onPlace?.();
-    });
+      if (event.button === 0) this.handlers.onMine?.();
+      if (event.button === 2) this.handlers.onPlace?.();
+    };
 
-    this.canvas.addEventListener('contextmenu', (event) => event.preventDefault());
+    this.onContextMenu = (event) => event.preventDefault();
 
-    document.addEventListener('mousemove', (event) => {
-      if (!this.locked) return;
-      const way = this.hooks.flipped?.() ? -1 : 1;
-      this.hooks.onLook?.(event.movementX * LOOK * way, event.movementY * LOOK * way);
-    });
+    this.onLockChange = () => {
+      this.locked = document.pointerLockElement === this.canvas;
+      this.handlers.onLockChange?.(this.locked);
+    };
+
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('mousemove', this.onMouseMove);
+    window.addEventListener('mousedown', this.onMouseDown);
+    window.addEventListener('contextmenu', this.onContextMenu);
+    document.addEventListener('pointerlockchange', this.onLockChange);
+    window.addEventListener('blur', () => this.keys.clear());
   }
 
-  unlock() {
-    if (document.pointerLockElement) document.exitPointerLock();
+  requestLock() {
+    if (this.locked) return;
+    try {
+      const result = this.canvas.requestPointerLock?.();
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    } catch {
+      // Pointer lock needs a focused document; headless captures do not grant it.
+    }
   }
 
-  /** Drain the one-shot actions, so none fires twice for a single key press. */
-  takeQueued() {
-    const out = { flip: this.flipQueued, jump: this.jumpQueued, hotbar: this.hotbarQueued };
-    this.flipQueued = false;
-    this.jumpQueued = false;
-    this.hotbarQueued = -1;
-    return out;
+  releaseLock() {
+    if (document.pointerLockElement) document.exitPointerLock?.();
+  }
+
+  isDown(code) {
+    return this.keys.has(code);
   }
 
   move() {
-    const ahead = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
-    const side = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
-    return { forward: ahead, strafe: side };
+    return {
+      forward: this.isDown('KeyW') || this.isDown('ArrowUp'),
+      back: this.isDown('KeyS') || this.isDown('ArrowDown'),
+      left: this.isDown('KeyA') || this.isDown('ArrowLeft'),
+      right: this.isDown('KeyD') || this.isDown('ArrowRight'),
+      jump: this.isDown('Space'),
+    };
   }
 
-  get jumping() {
-    return this.keys.has('Space');
+  clear() {
+    this.keys.clear();
   }
 }
